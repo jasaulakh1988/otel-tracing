@@ -1,0 +1,17 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "es:ESHttpPost",
+        "es:ESHttpPut",
+        "es:ESHttpGet",
+        "es:ESHttpHead"
+      ],
+      "Resource": [
+        "arn:aws:es:<AWS_REGION>:<AWS_ACCOUNT_ID>:domain/<OPENSEARCH_DOMAIN_NAME>/*"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,284 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tracing
+  labels:
+    name: tracing
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-gateway
+  namespace: tracing
+  annotations:
+    # Replace with your IAM role ARN created from iam/otel-trust-policy.json
+    eks.amazonaws.com/role-arn: arn:aws:iam::<AWS_ACCOUNT_ID>:role/otel-gateway-opensearch-role
+
+---
+# Headless service for OpenSearch (optional - used if you want to reference OpenSearch by service name)
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch
+  namespace: tracing
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+  - port: 443
+    targetPort: 443
+    protocol: TCP
+    name: https
+
+---
+# Optional: Manually define OpenSearch endpoints if using VPC endpoint
+# Uncomment and add your OpenSearch VPC endpoint IPs if needed
+# apiVersion: v1
+# kind: Endpoints
+# metadata:
+#   name: opensearch
+#   namespace: tracing
+# subsets:
+# - addresses:
+#   - ip: <OPENSEARCH_IP_1>
+#   - ip: <OPENSEARCH_IP_2>
+#   - ip: <OPENSEARCH_IP_3>
+#   ports:
+#   - port: 443
+#     name: https
+#     protocol: TCP
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-gateway-config
+  namespace: tracing
+data:
+  config.yaml: |
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      batch:
+        timeout: 10s
+        send_batch_size: 1024
+
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 1800
+        spike_limit_mib: 400
+
+      resource:
+        attributes:
+          - key: gateway
+            value: "otel-gateway"
+            action: upsert
+
+      # Tail sampling: keeps all errors, slow traces (>1s), and 20% of normal traces
+      tail_sampling:
+        decision_wait: 10s
+        num_traces: 100
+        expected_new_traces_per_sec: 100
+        policies:
+          - name: errors-policy
+            type: status_code
+            status_code:
+              status_codes:
+                - ERROR
+          - name: slow-traces-policy
+            type: latency
+            latency:
+              threshold_ms: 1000
+          - name: probabilistic-policy
+            type: probabilistic
+            probabilistic:
+              sampling_percentage: 20
+
+    exporters:
+      otlp/dataprepper:
+        endpoint: data-prepper.tracing.svc.cluster.local:21890
+        tls:
+          insecure: true
+
+      logging:
+        verbosity: detailed
+        sampling_initial: 5
+        sampling_thereafter: 200
+
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource, tail_sampling, batch]
+          exporters: [otlp/dataprepper, logging]
+
+      telemetry:
+        logs:
+          level: info
+        metrics:
+          address: 0.0.0.0:8888
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-gateway
+  namespace: tracing
+  labels:
+    app: otel-gateway
+    component: trace-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: otel-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: otel-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8888"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: otel-gateway
+
+      # Uncomment and customize for your node selectors/tolerations
+      # tolerations:
+      #   - key: "node-role.kubernetes.io/your-taint"
+      #     operator: "Equal"
+      #     value: "true"
+      #     effect: "NoSchedule"
+      # nodeSelector:
+      #   node-role: your-node-pool
+
+      containers:
+        - name: otel-gateway
+          image: otel/opentelemetry-collector-contrib:0.91.0
+          args:
+            - "--config=/etc/otel/config.yaml"
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+              protocol: TCP
+            - name: otlp-http
+              containerPort: 4318
+              protocol: TCP
+            - name: metrics
+              containerPort: 8888
+              protocol: TCP
+            - name: health
+              containerPort: 13133
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otel
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          env:
+            - name: GOMEMLIMIT
+              value: "1800MiB"
+            - name: AWS_REGION
+              value: "<AWS_REGION>"  # e.g., us-east-1
+            - name: K8S_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+      volumes:
+        - name: config
+          configMap:
+            name: otel-gateway-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-gateway
+  namespace: tracing
+  labels:
+    app: otel-gateway
+spec:
+  type: ClusterIP
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
+    - name: metrics
+      port: 8888
+      targetPort: 8888
+      protocol: TCP
+  selector:
+    app: otel-gateway
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: otel-gateway
+  namespace: tracing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: otel-gateway
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

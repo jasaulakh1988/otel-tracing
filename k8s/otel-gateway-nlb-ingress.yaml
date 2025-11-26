@@ -1,0 +1,30 @@
+---
+# Option 2A: Using LoadBalancer Service (simpler)
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-gateway-nlb
+  namespace: tracing
+  annotations:
+    # AWS Load Balancer Controller annotations
+    service.beta.kubernetes.io/aws-load-balancer-type: "external"
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internal"  # or "internet-facing" for public
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+    # Optional: Specify subnets
+    # service.beta.kubernetes.io/aws-load-balancer-subnets: subnet-xxxxx,subnet-yyyyy
+    # Optional: Add tags
+    # service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Environment=production,Team=platform"
+spec:
+  type: LoadBalancer
+  selector:
+    app: otel-gateway
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP

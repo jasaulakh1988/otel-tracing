@@ -1,0 +1,217 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: go-trace-app
+  namespace: tracing
+  labels:
+    app: go-trace-app
+    example: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: go-trace-app
+  template:
+    metadata:
+      labels:
+        app: go-trace-app
+      annotations:
+        description: "Example Go HTTP application with OpenTelemetry instrumentation"
+    spec:
+      # Uncomment and customize for your node selectors/tolerations
+      # nodeSelector:
+      #   node-role: your-node-pool
+      # tolerations:
+      #   - key: "node-role.kubernetes.io/your-taint"
+      #     operator: "Equal"
+      #     value: "true"
+      #     effect: "NoSchedule"
+      
+      containers:
+      - name: app
+        image: golang:1.21-alpine
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            # Install dependencies
+            apk add --no-cache git
+            
+            # Create Go module
+            mkdir -p /app
+            cd /app
+            
+            cat > go.mod <<'EOF'
+            module example.com/go-trace-app
+
+            go 1.21
+
+            require (
+                go.opentelemetry.io/otel v1.21.0
+                go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.21.0
+                go.opentelemetry.io/otel/sdk v1.21.0
+            )
+            EOF
+            
+            # Create main application
+            cat > main.go <<'EOF'
+            package main
+
+            import (
+                "context"
+                "encoding/json"
+                "fmt"
+                "log"
+                "math/rand"
+                "net/http"
+                "time"
+
+                "go.opentelemetry.io/otel"
+                "go.opentelemetry.io/otel/attribute"
+                "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+                "go.opentelemetry.io/otel/sdk/resource"
+                sdktrace "go.opentelemetry.io/otel/sdk/trace"
+                semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
+            )
+
+            func initTracer() (*sdktrace.TracerProvider, error) {
+                ctx := context.Background()
+
+                // Create OTLP HTTP exporter
+                exporter, err := otlptracehttp.New(ctx,
+                    otlptracehttp.WithEndpoint("otel-collector.tracing.svc.cluster.local:4318"),
+                    otlptracehttp.WithInsecure(),
+                )
+                if err != nil {
+                    return nil, fmt.Errorf("failed to create exporter: %w", err)
+                }
+
+                // Create resource
+                res, err := resource.New(ctx,
+                    resource.WithAttributes(
+                        semconv.ServiceName("go-app"),
+                        semconv.ServiceVersion("1.0.0"),
+                    ),
+                )
+                if err != nil {
+                    return nil, fmt.Errorf("failed to create resource: %w", err)
+                }
+
+                // Create TracerProvider
+                tp := sdktrace.NewTracerProvider(
+                    sdktrace.WithBatcher(exporter),
+                    sdktrace.WithResource(res),
+                )
+
+                otel.SetTracerProvider(tp)
+                return tp, nil
+            }
+
+            func main() {
+                // Initialize tracer
+                tp, err := initTracer()
+                if err != nil {
+                    log.Fatalf("Failed to initialize tracer: %v", err)
+                }
+                defer func() {
+                    if err := tp.Shutdown(context.Background()); err != nil {
+                        log.Printf("Error shutting down tracer provider: %v", err)
+                    }
+                }()
+
+                tracer := otel.Tracer("go-app")
+
+                // Root handler
+                http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+                    ctx, span := tracer.Start(r.Context(), "handle-request")
+                    defer span.End()
+
+                    // Simulate processing
+                    time.Sleep(time.Duration(rand.Intn(400)+100) * time.Millisecond)
+
+                    span.SetAttributes(attribute.String("http.method", r.Method))
+                    w.Write([]byte("Hello from Go!"))
+                })
+
+                // API data handler
+                http.HandleFunc("/api/data", func(w http.ResponseWriter, r *http.Request) {
+                    ctx, span := tracer.Start(r.Context(), "process-data")
+                    defer span.End()
+
+                    // Simulate database query
+                    time.Sleep(time.Duration(rand.Intn(600)+200) * time.Millisecond)
+
+                    data := map[string]interface{}{
+                        "status": "ok",
+                        "items":  []int{10, 20, 30},
+                    }
+
+                    span.SetAttributes(
+                        attribute.Int("items.count", len(data["items"].([]int))),
+                    )
+
+                    w.Header().Set("Content-Type", "application/json")
+                    json.NewEncoder(w).Encode(data)
+                })
+
+                // Health check
+                http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+                    w.Write([]byte(`{"status":"healthy"}`))
+                })
+
+                log.Println("Starting Go trace application on :8080...")
+                log.Println("OTEL endpoint: otel-collector.tracing.svc.cluster.local:4318")
+                if err := http.ListenAndServe(":8080", nil); err != nil {
+                    log.Fatal(err)
+                }
+            }
+            EOF
+            
+            # Download dependencies and run
+            go mod download
+            go run main.go
+        
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: go-trace-app
+  namespace: tracing
+  labels:
+    app: go-trace-app
+spec:
+  type: ClusterIP
+  selector:
+    app: go-trace-app
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+    protocol: TCP

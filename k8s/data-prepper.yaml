@@ -1,0 +1,150 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: data-prepper-config
+  namespace: tracing
+data:
+  data-prepper-config.yaml: |
+    ssl: false
+    serverPort: 4900
+    metricRegistries:
+      - Prometheus
+  pipelines.yaml: |
+    entry-pipeline:
+      source:
+        otel_trace_source:
+          ssl: false
+          port: 21890
+      processor:
+        - trace_peer_forwarder:
+      sink:
+        - pipeline:
+            name: "raw-pipeline"
+        - pipeline:
+            name: "service-map-pipeline"
+    raw-pipeline:
+      source:
+        pipeline:
+          name: "entry-pipeline"
+      processor:
+        - otel_trace_raw:
+      sink:
+        - opensearch:
+            hosts:
+              # Use your OpenSearch VPC endpoint or public endpoint
+              # For VPC: https://vpc-<domain-name>-<random-id>.<region>.es.amazonaws.com:443
+              # For public: https://<domain-name>.<region>.es.amazonaws.com:443
+              - "${OPENSEARCH_ENDPOINT}"
+            aws_sigv4: true
+            aws_region: "${AWS_REGION}"
+            index_type: trace-analytics-raw
+    service-map-pipeline:
+      source:
+        pipeline:
+          name: "entry-pipeline"
+      processor:
+        - service_map:
+      sink:
+        - opensearch:
+            hosts:
+              - "${OPENSEARCH_ENDPOINT}"
+            aws_sigv4: true
+            aws_region: "${AWS_REGION}"
+            index_type: trace-analytics-service-map
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: data-prepper
+  namespace: tracing
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: data-prepper
+  template:
+    metadata:
+      labels:
+        app: data-prepper
+    spec:
+      serviceAccountName: otel-gateway
+      
+      # Uncomment and customize for your node selectors/tolerations
+      # tolerations:
+      #   - key: "node-role.kubernetes.io/your-taint"
+      #     operator: "Equal"
+      #     value: "true"
+      #     effect: "NoSchedule"
+      # nodeSelector:
+      #   node-role: your-node-pool
+      
+      containers:
+        - name: data-prepper
+          # Use official Data Prepper image
+          # For ARM64 (Graviton): Use opensearchproject/data-prepper:latest (multi-arch)
+          # For x86: opensearchproject/data-prepper:2.6.1
+          image: opensearchproject/data-prepper:2.6.1
+          ports:
+            - containerPort: 21890
+              protocol: TCP
+              name: otlp
+            - containerPort: 4900
+              protocol: TCP
+              name: metrics
+          volumeMounts:
+            - name: config
+              mountPath: /usr/share/data-prepper/pipelines/pipelines.yaml
+              subPath: pipelines.yaml
+            - name: config
+              mountPath: /usr/share/data-prepper/config/data-prepper-config.yaml
+              subPath: data-prepper-config.yaml
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: 2
+              memory: 2Gi
+          env:
+            - name: OPENSEARCH_ENDPOINT
+              value: "https://<YOUR_OPENSEARCH_ENDPOINT>:443"
+            - name: AWS_REGION
+              value: "<AWS_REGION>"
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 4900
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 4900
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: data-prepper-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: data-prepper
+  namespace: tracing
+spec:
+  type: ClusterIP
+  ports:
+    - name: otlp
+      port: 21890
+      targetPort: 21890
+      protocol: TCP
+    - name: metrics
+      port: 4900
+      targetPort: 4900
+      protocol: TCP
+  selector:
+    app: data-prepper

@@ -1,0 +1,80 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: traffic-generator
+  namespace: tracing
+  labels:
+    app: traffic-generator
+    example: "true"
+spec:
+  # Run every minute
+  schedule: "*/1 * * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: traffic-generator
+        spec:
+          restartPolicy: OnFailure
+          
+          # Uncomment and customize for your node selectors/tolerations
+          # nodeSelector:
+          #   node-role: your-node-pool
+          # tolerations:
+          #   - key: "node-role.kubernetes.io/your-taint"
+          #     operator: "Equal"
+          #     value: "true"
+          #     effect: "NoSchedule"
+          
+          containers:
+          - name: traffic-gen
+            image: curlimages/curl:latest
+            command: ["/bin/sh", "-c"]
+            args:
+              - |
+                echo "=== Traffic Generator Started ==="
+                echo "Timestamp: $(date)"
+                echo ""
+                
+                # Generate traffic to Python app
+                echo "Generating traffic to Python app..."
+                for i in 1 2 3 4 5; do
+                  echo "  Request $i to Python app (/)..."
+                  curl -s http://python-trace-app.tracing.svc.cluster.local:5000/ || echo "  Failed"
+                  
+                  echo "  Request $i to Python app (/api/data)..."
+                  curl -s http://python-trace-app.tracing.svc.cluster.local:5000/api/data || echo "  Failed"
+                  
+                  sleep 1
+                done
+                
+                echo ""
+                
+                # Generate traffic to Go app
+                echo "Generating traffic to Go app..."
+                for i in 1 2 3 4 5; do
+                  echo "  Request $i to Go app (/)..."
+                  curl -s http://go-trace-app.tracing.svc.cluster.local:8080/ || echo "  Failed"
+                  
+                  echo "  Request $i to Go app (/api/data)..."
+                  curl -s http://go-trace-app.tracing.svc.cluster.local:8080/api/data || echo "  Failed"
+                  
+                  sleep 1
+                done
+                
+                echo ""
+                echo "=== Traffic Generation Complete ==="
+                echo "Total requests: 20 (10 Python + 10 Go)"
+            
+            resources:
+              requests:
+                cpu: 50m
+                memory: 32Mi
+              limits:
+                cpu: 100m
+                memory: 64Mi

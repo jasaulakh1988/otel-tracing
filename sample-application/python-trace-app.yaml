@@ -1,0 +1,154 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: python-trace-app
+  namespace: tracing
+  labels:
+    app: python-trace-app
+    example: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: python-trace-app
+  template:
+    metadata:
+      labels:
+        app: python-trace-app
+      annotations:
+        description: "Example Python Flask application with OpenTelemetry auto-instrumentation"
+    spec:
+      # Uncomment and customize for your node selectors/tolerations
+      # nodeSelector:
+      #   node-role: your-node-pool
+      # tolerations:
+      #   - key: "node-role.kubernetes.io/your-taint"
+      #     operator: "Equal"
+      #     value: "true"
+      #     effect: "NoSchedule"
+      
+      containers:
+      - name: app
+        image: python:3.11-slim
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            # Install dependencies
+            pip install flask \
+                        opentelemetry-distro \
+                        opentelemetry-exporter-otlp \
+                        opentelemetry-instrumentation-flask
+            
+            # Create application directory
+            mkdir -p /app
+            
+            # Create Flask application with OTEL instrumentation
+            cat > /app/app.py <<'EOF'
+            from flask import Flask
+            from opentelemetry import trace
+            from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import BatchSpanProcessor
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+            from opentelemetry.sdk.resources import Resource
+            from opentelemetry.instrumentation.flask import FlaskInstrumentor
+            import time
+            import random
+
+            # Configure OpenTelemetry
+            resource = Resource(attributes={
+                "service.name": "python-app",
+                "service.version": "1.0.0"
+            })
+            
+            provider = TracerProvider(resource=resource)
+            
+            # Export to local OTEL Collector
+            processor = BatchSpanProcessor(
+                OTLPSpanExporter(
+                    endpoint="http://otel-collector.tracing.svc.cluster.local:4318/v1/traces"
+                )
+            )
+            provider.add_span_processor(processor)
+            trace.set_tracer_provider(provider)
+
+            # Create Flask app
+            app = Flask(__name__)
+            
+            # Auto-instrument Flask
+            FlaskInstrumentor().instrument_app(app)
+
+            # Get tracer for manual spans
+            tracer = trace.get_tracer(__name__)
+
+            @app.route('/')
+            def hello():
+                with tracer.start_as_current_span("hello-span"):
+                    # Simulate processing time
+                    time.sleep(random.uniform(0.1, 0.5))
+                    return "Hello from Python!"
+
+            @app.route('/api/data')
+            def data():
+                with tracer.start_as_current_span("fetch-data"):
+                    # Simulate database query
+                    time.sleep(random.uniform(0.2, 0.8))
+                    return {"status": "ok", "data": [1, 2, 3]}
+
+            @app.route('/health')
+            def health():
+                return {"status": "healthy"}
+
+            if __name__ == '__main__':
+                print("Starting Python trace application...")
+                print("OTEL endpoint: http://otel-collector.tracing.svc.cluster.local:4318/v1/traces")
+                app.run(host='0.0.0.0', port=5000)
+            EOF
+            
+            # Run the application
+            python /app/app.py
+        
+        ports:
+        - name: http
+          containerPort: 5000
+          protocol: TCP
+        
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: python-trace-app
+  namespace: tracing
+  labels:
+    app: python-trace-app
+spec:
+  type: ClusterIP
+  selector:
+    app: python-trace-app
+  ports:
+  - name: http
+    port: 5000
+    targetPort: 5000
+    protocol: TCP

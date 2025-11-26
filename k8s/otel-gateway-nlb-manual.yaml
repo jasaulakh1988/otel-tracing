@@ -1,0 +1,28 @@
+---
+# Use this if you have pre-created NLB and Target Groups
+# Requires AWS Load Balancer Controller installed
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: otel-gateway-tgb-grpc
+  namespace: tracing
+spec:
+  # Replace with your gRPC Target Group ARN
+  targetGroupARN: arn:aws:elasticloadbalancing:<AWS_REGION>:<AWS_ACCOUNT_ID>:targetgroup/<TG_NAME_GRPC>/<TG_ID>
+  serviceRef:
+    name: otel-gateway
+    port: 4317
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: otel-gateway-tgb-http
+  namespace: tracing
+spec:
+  # Replace with your HTTP Target Group ARN
+  targetGroupARN: arn:aws:elasticloadbalancing:<AWS_REGION>:<AWS_ACCOUNT_ID>:targetgroup/<TG_NAME_HTTP>/<TG_ID>
+  serviceRef:
+    name: otel-gateway
+    port: 4318
+  targetType: ip
